@@ -372,8 +372,9 @@
           ].filter(Boolean).join(' + ');
           return `
           <tr class="${covered ? 'covered' : ''}">
-            <td><span style="font-family:var(--serif);font-size:13px;color:var(--ink)">${esc(l.coffee_name)}</span>
-              <div style="font-size:10px;color:var(--drift)">${breakdown}${legacy ? '' : ` · ${l.own_math ? '<span style="color:var(--olive)">own batch size</span>' : 'default batch'} ${l.batch_green_in} → ${l.batch_roasted_out} lbs`}</div></td>
+            <td><span style="font-family:var(--serif);font-size:13px;color:var(--ink)">${esc(l.coffee_name)}</span>${l.variant_shop_name ? ` <span style="font-size:9px;letter-spacing:.14em;text-transform:uppercase;border:1px solid var(--warn);color:var(--warn);padding:2px 7px">${esc(l.variant_shop_name)} roast</span>` : ''}
+              <div style="font-size:10px;color:var(--drift)">${breakdown}${legacy ? '' : ` · ${l.own_math ? '<span style="color:var(--olive)">own batch size</span>' : 'default batch'} ${l.batch_green_in} → ${l.batch_roasted_out} lbs`}</div>
+              ${l.components ? `<div style="font-size:10px;color:var(--graphite)">${l.components.map(c => `${Math.round(c.ratio * 100)}% ${esc(c.name)}`).join(' · ')}</div>` : ''}</td>
             <td><span class="profile ${l.profile}">${PROFILE_NAMES[l.profile]}</span></td>
             <td class="num" style="color:var(--ink);font-size:13px">${l.owed_lbs} lbs</td>
             <td class="num">${legacy ? '—' : (l.stock_lbs > 0 ? `<span class="stockbox">${l.stock_lbs} lbs</span>` : '<span style="color:var(--linen)">—</span>')}</td>
@@ -400,7 +401,7 @@
     async function doFill(line, mode, actualOut) {
       const r = await api('/api/roast-program/fill', {
         method: 'POST',
-        body: JSON.stringify({ coffee_id: line.coffee_id, profile: line.profile, mode, actual_out_lbs: actualOut }),
+        body: JSON.stringify({ coffee_id: line.coffee_id, profile: line.profile, mode, actual_out_lbs: actualOut, variant_shop_id: line.variant_shop_id ?? null }),
       });
       const mails = (r.roasted_emails || []).map(m =>
         m.sent ? `✉ “Roasted” email sent to ${esc(m.shop_name)}` : `⚠ ${esc(m.shop_name)} fully roasted, but email not sent: ${esc(m.reason)}`);
@@ -433,7 +434,7 @@
             <div class="mode-d" style="margin-top:6px">leaves <strong style="font-weight:400;color:var(--ink)">${mp.leftover_lbs} lbs</strong> on the shelf</div>
           </div>`;
         openModal(`
-          <div class="modal-title">Fill Order — ${esc(line.coffee_name)} · ${PROFILE_NAMES[line.profile]}</div>
+          <div class="modal-title">Fill Order — ${esc(line.coffee_name)} · ${PROFILE_NAMES[line.profile]}${line.variant_shop_name ? ` · ${esc(line.variant_shop_name)} roast` : ''}</div>
           <div class="modal-body">
             <div class="calcline" style="border-bottom:2px solid var(--ink);margin-bottom:14px">
               <span>Owed to ${line.orders_count} order${line.orders_count === 1 ? '' : 's'} · ${line.shops.map(esc).join(', ')}</span><b>${line.owed_lbs} lbs</b></div>
@@ -451,6 +452,13 @@
               <div class="calcline"><span>Still short</span><b>${p.short_lbs} lbs</b></div>
               <div class="calcline"><span>Whole batches (${line.batch_green_in} → ${line.batch_roasted_out} lbs each)</span><b>${p.batches || 'none'}</b></div>
               <div class="calcline"><span>Green to weigh out</span><b>${p.green_in_lbs} lbs · ${kg(p.green_in_lbs)} kg</b></div>
+              ${line.components && p.green_in_lbs > 0 ? `
+                <div style="border-left:3px solid var(--olive);background:var(--stone);padding:8px 12px;margin:6px 0;font-size:11px">
+                  ${line.components.map(c => `<div style="display:flex;justify-content:space-between;gap:10px">
+                    <span>· ${esc(c.name)} (${Math.round(c.ratio * 100)}%)</span>
+                    <b style="font-weight:400">${(Math.round(p.green_in_lbs * c.ratio * 10) / 10)} lbs · ${kg(p.green_in_lbs * c.ratio)} kg</b>
+                  </div>`).join('')}
+                </div>` : ''}
               <div class="calcline"><span>Expected output</span><b>${p.expected_out_lbs} lbs</b></div>
             </div>
             ${p.batches ? `
@@ -500,7 +508,7 @@
         <thead><tr><th>Coffee</th><th>Profile</th><th class="num">On Hand</th><th class="num">Committed</th><th class="num">Free</th><th>Last Roast</th><th class="num">Adjust</th></tr></thead>
         <tbody>${data.rows.map((r, idx) => `
           <tr>
-            <td style="font-family:var(--serif);font-size:13px;color:var(--ink)">${esc(r.coffee_name)}</td>
+            <td style="font-family:var(--serif);font-size:13px;color:var(--ink)">${esc(r.coffee_name)}${r.variant_shop_name ? ` <span style="font-size:9px;letter-spacing:.14em;text-transform:uppercase;border:1px solid var(--warn);color:var(--warn);padding:2px 7px;font-family:var(--mono)">${esc(r.variant_shop_name)} roast</span>` : ''}</td>
             <td><span class="profile ${r.profile}">${PROFILE_NAMES[r.profile]}</span></td>
             <td class="num" style="color:var(--ink);font-size:13px">${r.lbs} lbs<div style="font-size:10px;color:var(--drift)">${kg(r.lbs)} kg</div></td>
             <td class="num">${r.committed_lbs > 0 ? `<span style="color:var(--warn)">${r.committed_lbs} lbs</span>` : '<span style="color:var(--linen)">—</span>'}</td>
@@ -529,7 +537,7 @@
 
     const adjust = async (row, delta, note) => {
       try {
-        await api('/api/on-hand/adjust', { method: 'POST', body: JSON.stringify({ coffee_id: row.coffee_id, profile: row.profile, delta_lbs: delta, note }) });
+        await api('/api/on-hand/adjust', { method: 'POST', body: JSON.stringify({ coffee_id: row.coffee_id, profile: row.profile, delta_lbs: delta, note, variant_shop_id: row.variant_shop_id ?? null }) });
         renderOnHand();
       } catch (e) { alert(e.message); }
     };
@@ -910,6 +918,7 @@
               ? `Exclusive: ${i.exclusive_shop_ids.map(id => esc((shops.find(s => s.id === id) || {}).name || '?')).join(', ') || 'nobody yet'}`
               : 'All shops'}</td>
             <td><div style="display:flex;gap:6px;justify-content:flex-end">
+              ${i.badge === 'Blend' ? `<button class="btn-sm btn" data-recipe="${i.id}">${i.has_recipe ? 'Recipe ✓' : 'Recipe'}</button>` : ''}
               <button class="btn-sm btn" data-sheet="${i.id}">${hasSheet(i) ? 'Info Sheet ✓' : 'Info Sheet'}</button>
               <button class="btn-sm btn" data-edit="${i.id}">Edit</button>
               ${i.active
@@ -940,6 +949,8 @@
       });
       listEl.querySelectorAll('[data-sheet]').forEach(btn => btn.onclick = () =>
         sheetEditor(items.find(i => String(i.id) === btn.dataset.sheet)));
+      listEl.querySelectorAll('[data-recipe]').forEach(btn => btn.onclick = () =>
+        blendEditor(items.find(i => String(i.id) === btn.dataset.recipe)));
       const act = (sel, path) => listEl.querySelectorAll(sel).forEach(btn => btn.onclick = async () => {
         if (path === 'archive' && !confirm(`Archive ${btn.dataset.name}? It disappears from every shop's price list immediately — order history keeps it. Restore anytime.`)) return;
         try {
@@ -1224,6 +1235,208 @@
               <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn btn-ghost" id="y-close">Close</button></div>
             </div></div>`;
           wrap.querySelector('#y-close').onclick = () => wrap.remove();
+        }
+      })();
+    }
+
+    // Blend recipe editor: the house recipe (components as % or kg, plus the
+    // blend's own batch math) and client-specific roasts — a shop with its
+    // own composition and yields. Ratios are stored normalized, so a recipe
+    // entered in kg scales to any batch count.
+    function blendEditor(item) {
+      const wrap = document.createElement('div');
+      wrap.className = 'modal-bg show';
+      document.body.appendChild(wrap);
+      wrap.innerHTML = `<div class="modal" style="width:420px"><div class="modal-body" style="font-size:12px;color:var(--drift)">Loading the recipe…</div></div>`;
+
+      let picks = [], shopsList = [];
+      // Block state: { shop_id (null = house), unit 'pct'|'kg', components: [{coffee_id, val}], math: {espresso:{green_in,roasted_out}, filter:{...}} }
+      let blocks = [];
+      const mathVal = m => ({ green_in: (m && m.green_in) ?? '', roasted_out: (m && m.roasted_out) ?? '' });
+      const fromApi = (b, shopId) => ({
+        shop_id: shopId,
+        unit: 'pct',
+        components: (b.components.length ? b.components : [{ coffee_id: '', val: '' }, { coffee_id: '', val: '' }])
+          .map(c => c.coffee_id !== undefined && c.ratio !== undefined
+            ? { coffee_id: c.coffee_id, val: Math.round(c.ratio * 1000) / 10 }
+            : c),
+        math: { espresso: mathVal(b.math && b.math.espresso), filter: mathVal(b.math && b.math.filter) },
+      });
+
+      const sumOf = b => b.components.reduce((s, c) => s + (parseFloat(c.val) || 0), 0);
+      const sumLabel = b => {
+        const s = Math.round(sumOf(b) * 10) / 10;
+        if (b.unit === 'pct') return { ok: Math.abs(s - 100) < 0.05, text: `${s}% ${Math.abs(s - 100) < 0.05 ? '✓' : '— must reach 100'}` };
+        return { ok: s > 0, text: s > 0 ? `${s} kg charge ✓` : 'enter weights' };
+      };
+
+      function blockHtml(b, bi) {
+        const house = b.shop_id == null;
+        const sl = sumLabel(b);
+        const opt = c => `<option value="${c.id}" ${String(c.id) === String(b.shop_id) ? 'selected' : ''}>${esc(c.name)}</option>`;
+        return `<div style="border:1px solid var(--stone);${house ? '' : 'border-left:3px solid var(--warn);'}padding:12px 14px;margin-bottom:12px" data-block="${bi}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+            <span style="font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--graphite)">
+              ${house ? 'House recipe — every client unless overridden' : `Client roast — <select data-vshop="${bi}" style="padding:3px 8px;font-size:11px">${shopsList.map(opt).join('')}</select>`}
+            </span>
+            <span style="display:flex;gap:10px;align-items:center">
+              <span style="display:inline-flex;border:1px solid var(--linen)">
+                <button type="button" data-unit="${bi}:pct" style="font-family:var(--mono);font-size:10px;padding:4px 10px;border:none;cursor:pointer;background:${b.unit === 'pct' ? 'var(--ink)' : 'transparent'};color:${b.unit === 'pct' ? 'var(--parch)' : 'var(--drift)'}">%</button>
+                <button type="button" data-unit="${bi}:kg" style="font-family:var(--mono);font-size:10px;padding:4px 10px;border:none;cursor:pointer;background:${b.unit === 'kg' ? 'var(--ink)' : 'transparent'};color:${b.unit === 'kg' ? 'var(--parch)' : 'var(--drift)'}">kg</button>
+              </span>
+              <span data-sum="${bi}" style="font-size:11px;color:${sl.ok ? 'var(--olive)' : 'var(--red)'}">${sl.text}</span>
+              ${house ? '' : `<button type="button" class="btn-sm btn" data-rmblock="${bi}">Remove</button>`}
+            </span>
+          </div>
+          ${b.components.map((c, ri) => `
+            <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+              <select data-comp="${bi}:${ri}" style="min-width:220px">
+                <option value="">— pick a coffee</option>
+                ${picks.map(p => `<option value="${p.id}" ${String(p.id) === String(c.coffee_id) ? 'selected' : ''}>${esc(p.name)}${p.active ? '' : ' (archived)'}</option>`).join('')}
+              </select>
+              <input data-val="${bi}:${ri}" value="${c.val}" inputmode="decimal" style="width:70px;text-align:right">
+              <span style="font-size:11px;color:var(--drift)">${b.unit}</span>
+              <button type="button" class="btn-sm btn" data-rmrow="${bi}:${ri}">×</button>
+            </div>`).join('')}
+          <button type="button" class="btn-sm btn" data-addrow="${bi}">+ Add component</button>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-top:10px">
+            ${['espresso', 'filter'].map(p => `
+              <div><span class="lbl" style="margin-bottom:4px">${p === 'espresso' ? 'Espresso' : 'Filter'}: green in</span>
+                <input data-math="${bi}:${p}:green_in" value="${b.math[p].green_in}" placeholder="${house ? 'default' : 'house'}" inputmode="decimal" style="width:80px;text-align:right"></div>
+              <div><span class="lbl" style="margin-bottom:4px">→ roasted out</span>
+                <input data-math="${bi}:${p}:roasted_out" value="${b.math[p].roasted_out}" placeholder="${house ? 'default' : 'house'}" inputmode="decimal" style="width:80px;text-align:right"></div>`).join('')}
+          </div>
+          <div style="font-size:10px;color:var(--drift);margin-top:6px">${house
+            ? 'Batch & yield are this blend’s own numbers — blank uses the roastery defaults from Roast Math.'
+            : 'Their roast runs its own moisture loss — blank falls back to the house numbers.'}</div>
+        </div>`;
+      }
+
+      function draw() {
+        wrap.innerHTML = `<div class="modal" style="width:760px;max-height:88vh;display:flex;flex-direction:column">
+          <div class="modal-title">Blend Recipe — ${esc(item.name)}</div>
+          <div class="modal-body" style="overflow-y:auto">
+            ${blocks.map((b, bi) => blockHtml(b, bi)).join('')}
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+              <button type="button" class="btn-sm btn" id="br-addvar">+ Add client roast</button>
+              <span style="font-size:11px;color:var(--drift)">A client without a variant always gets the house recipe. Client-roast orders become their own line and their own shelf on the Roast page.</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;justify-content:flex-end;align-items:center;padding:14px 18px;border-top:1px solid var(--stone)">
+            <span class="err" id="br-err" style="margin-right:auto"></span>
+            <button type="button" class="btn btn-ghost" id="br-cancel">Cancel</button>
+            <button type="button" class="btn" id="br-save">Save Blend</button>
+          </div></div>`;
+        wire();
+      }
+
+      function wire() {
+        const sel = s => wrap.querySelectorAll(s);
+        sel('[data-comp]').forEach(el => el.onchange = () => {
+          const [bi, ri] = el.dataset.comp.split(':').map(Number);
+          blocks[bi].components[ri].coffee_id = el.value;
+        });
+        sel('[data-val]').forEach(el => el.oninput = () => {
+          const [bi, ri] = el.dataset.val.split(':').map(Number);
+          blocks[bi].components[ri].val = el.value;
+          const sl = sumLabel(blocks[bi]);
+          const sm = wrap.querySelector(`[data-sum="${bi}"]`);
+          sm.textContent = sl.text;
+          sm.style.color = sl.ok ? 'var(--olive)' : 'var(--red)';
+        });
+        sel('[data-math]').forEach(el => el.oninput = () => {
+          const [bi, p, k] = el.dataset.math.split(':');
+          blocks[Number(bi)].math[p][k] = el.value;
+        });
+        sel('[data-unit]').forEach(el => el.onclick = () => {
+          const [bi, u] = el.dataset.unit.split(':');
+          const b = blocks[Number(bi)];
+          if (b.unit === u) return;
+          // Converting keeps the proportions: % ↔ kg of one espresso charge.
+          const s = sumOf(b);
+          const chargeKg = (parseFloat(b.math.espresso.green_in) || 55) / 2.20462;
+          if (s > 0) b.components.forEach(c => {
+            const v = parseFloat(c.val) || 0;
+            c.val = u === 'kg' ? Math.round(chargeKg * v / s * 10) / 10 : Math.round(v / s * 1000) / 10;
+          });
+          b.unit = u;
+          draw();
+        });
+        sel('[data-addrow]').forEach(el => el.onclick = () => {
+          blocks[Number(el.dataset.addrow)].components.push({ coffee_id: '', val: '' });
+          draw();
+        });
+        sel('[data-rmrow]').forEach(el => el.onclick = () => {
+          const [bi, ri] = el.dataset.rmrow.split(':').map(Number);
+          blocks[bi].components.splice(ri, 1);
+          draw();
+        });
+        sel('[data-rmblock]').forEach(el => el.onclick = () => {
+          blocks.splice(Number(el.dataset.rmblock), 1);
+          draw();
+        });
+        sel('[data-vshop]').forEach(el => el.onchange = () => {
+          blocks[Number(el.dataset.vshop)].shop_id = parseInt(el.value, 10);
+        });
+        wrap.querySelector('#br-addvar').onclick = () => {
+          const used = new Set(blocks.map(b => b.shop_id).filter(x => x != null));
+          const free = shopsList.find(s => !used.has(s.id));
+          if (!free) return alert('Every shop already has a client roast.');
+          blocks.push({ shop_id: free.id, unit: 'pct', components: [{ coffee_id: '', val: '' }, { coffee_id: '', val: '' }], math: { espresso: mathVal(null), filter: mathVal(null) } });
+          draw();
+        };
+        wrap.querySelector('#br-cancel').onclick = () => wrap.remove();
+        wrap.querySelector('#br-save').onclick = save;
+      }
+
+      function toPayload(b) {
+        const s = sumOf(b);
+        return {
+          components: b.components
+            .filter(c => c.coffee_id !== '' && parseFloat(c.val) > 0)
+            .map(c => ({ coffee_id: parseInt(c.coffee_id, 10), ratio: (parseFloat(c.val) || 0) / (b.unit === 'pct' ? 100 : s) })),
+          math: Object.fromEntries(['espresso', 'filter'].map(p => {
+            const m = b.math[p];
+            return [p, m.green_in !== '' ? { green_in: m.green_in, roasted_out: m.roasted_out } : null];
+          })),
+        };
+      }
+
+      async function save() {
+        const err = wrap.querySelector('#br-err');
+        for (const b of blocks) {
+          const sl = sumLabel(b);
+          if (b.components.some(c => c.coffee_id !== '' || c.val !== '') && !sl.ok) {
+            err.textContent = `${b.shop_id == null ? 'House recipe' : 'A client roast'}: ${b.unit === 'pct' ? 'shares must sum to 100%' : 'enter component weights'}`;
+            return;
+          }
+        }
+        const house = toPayload(blocks.find(b => b.shop_id == null));
+        const variants = blocks.filter(b => b.shop_id != null)
+          .map(b => ({ shop_id: b.shop_id, ...toPayload(b) }));
+        wrap.querySelector('#br-save').disabled = true;
+        try {
+          await api(`/api/blends/${item.id}`, { method: 'PUT', body: JSON.stringify({ house, variants }) });
+          items = await api('/api/catalog');
+          wrap.remove(); drawList();
+        } catch (e) {
+          wrap.querySelector('#br-save').disabled = false;
+          err.textContent = e.message;
+        }
+      }
+
+      (async () => {
+        try {
+          const data = await api(`/api/blends/${item.id}`);
+          picks = data.pick_from; shopsList = data.shops;
+          blocks = [fromApi(data.house, null), ...data.variants.map(v => fromApi(v, v.shop_id))];
+          draw();
+        } catch (e) {
+          wrap.innerHTML = `<div class="modal" style="width:480px"><div class="modal-body">
+            <div style="font-size:12px;color:var(--red)">${esc(e.message)}</div>
+            <div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn btn-ghost" id="br-x">Close</button></div>
+          </div></div>`;
+          wrap.querySelector('#br-x').onclick = () => wrap.remove();
         }
       })();
     }
