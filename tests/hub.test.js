@@ -483,6 +483,90 @@ const j = client(API, 'x-hub-key');
     ok(r.body.some(a => /added manager login "venice-sam"/.test(a.action)) && r.body.some(a => /removed manager login "venice-sam"/.test(a.action)),
       'login lifecycle is audited');
 
+    section('blend recipes: walls, client roasts, split batches, shelf isolation');
+    r = await j('POST', '/api/catalog', { name: 'Brazil Base', price_per_lb: 10 }, OWNER);
+    const bbId = r.body.id;
+    r = await j('POST', '/api/catalog', { name: 'Colombia Base', price_per_lb: 11 }, OWNER);
+    const cbId = r.body.id;
+    r = await j('POST', '/api/catalog', { name: 'House Blend', price_per_lb: 15, badge: 'Blend' }, OWNER);
+    const hbId = r.body.id;
+    r = await j('POST', '/api/catalog', { name: 'Other Blend', price_per_lb: 15, badge: 'Blend' }, OWNER);
+    const obId = r.body.id;
+
+    const goodHouse = { components: [{ coffee_id: bbId, ratio: 0.6 }, { coffee_id: cbId, ratio: 0.4 }], math: { espresso: { green_in: 55, roasted_out: 46.8 } } };
+    r = await j('PUT', `/api/blends/${bbId}`, { house: goodHouse }, OWNER);
+    ok(r.status === 400 && /Blend badge/.test(r.body.error), 'recipes only attach to Blend-badged coffees');
+    r = await j('PUT', `/api/blends/${hbId}`, { house: goodHouse }, STAFF);
+    ok(r.status === 403, 'staff cannot edit recipes');
+    r = await j('PUT', `/api/blends/${hbId}`, { house: { components: [{ coffee_id: bbId, ratio: 0.6 }, { coffee_id: cbId, ratio: 0.3 }] } }, OWNER);
+    ok(r.status === 400 && /sum to 100/.test(r.body.error), 'ratios must sum to 100%');
+    r = await j('PUT', `/api/blends/${hbId}`, { house: { components: [{ coffee_id: hbId, ratio: 0.5 }, { coffee_id: bbId, ratio: 0.5 }] } }, OWNER);
+    ok(r.status === 400 && /contain itself/.test(r.body.error), 'a blend cannot contain itself');
+    r = await j('PUT', `/api/blends/${hbId}`, { house: { components: [{ coffee_id: bbId, ratio: 0.5 }, { coffee_id: bbId, ratio: 0.5 }] } }, OWNER);
+    ok(r.status === 400 && /twice/.test(r.body.error), 'duplicate components rejected');
+    r = await j('PUT', `/api/blends/${hbId}`, { house: { components: [{ coffee_id: obId, ratio: 0.5 }, { coffee_id: bbId, ratio: 0.5 }] } }, OWNER);
+    ok(r.status === 400 && /cannot nest/.test(r.body.error), 'blends cannot nest');
+
+    r = await j('PUT', `/api/blends/${hbId}`, {
+      house: goodHouse,
+      variants: [{ shop_id: shop2, components: [{ coffee_id: bbId, ratio: 0.7 }, { coffee_id: cbId, ratio: 0.3 }], math: { espresso: { green_in: 55, roasted_out: 46.2 } } }],
+    }, OWNER);
+    ok(r.status === 200, 'house recipe + client roast saved');
+    r = await j('GET', `/api/blends/${hbId}`, null, STAFF);
+    ok(r.body.house.components.length === 2 && r.body.house.math.espresso.roasted_out === 46.8
+      && r.body.variants.length === 1 && r.body.variants[0].shop_id === shop2 && r.body.variants[0].components[0].ratio === 0.7,
+      'recipe round-trips with variant math');
+    r = await j('GET', '/api/catalog', null, OWNER);
+    ok(r.body.find(i => i.id === hbId).has_recipe === true && r.body.find(i => i.id === obId).has_recipe === false,
+      'catalog flags which blends carry a recipe');
+
+    // Demand: 30 lb espresso from shop 1 (house) + 20 lb from shop 2 (client roast).
+    r = await ingest(1, { order_date: '2026-12-01', source_order_id: 9001, items: [{ coffee_id: hbId, roast: 'espresso', lbs: 30 }] });
+    const bo1 = r.body.hub_order_id;
+    r = await ingest(shop2, { order_date: '2026-12-01', source_order_id: 9002, items: [{ coffee_id: hbId, roast: 'espresso', lbs: 20 }] });
+    const bo2 = r.body.hub_order_id;
+    await j('PATCH', `/api/orders/${bo1}`, { status: 'confirmed' }, STAFF);
+    await j('PATCH', `/api/orders/${bo2}`, { status: 'confirmed' }, STAFF);
+    r = await j('GET', '/api/roast-program', null, STAFF);
+    const houseLine = r.body.lines.find(l => l.coffee_id === hbId && l.profile === 'espresso' && l.variant_shop_id === null);
+    const clientLine = r.body.lines.find(l => l.coffee_id === hbId && l.profile === 'espresso' && l.variant_shop_id === shop2);
+    ok(houseLine && clientLine, 'blend demand splits into house and client-roast lines');
+    ok(houseLine.owed_lbs === 30 && houseLine.batch_roasted_out === 46.8
+      && houseLine.components.map(c => c.ratio).join(',') === '0.6,0.4', 'house line: own yield and 60/40 weigh-out');
+    ok(clientLine.owed_lbs === 20 && clientLine.batch_roasted_out === 46.2 && /Venice/.test(clientLine.variant_shop_name)
+      && clientLine.components[0].ratio === 0.7, `client line: own yield, 70/30 recipe (${clientLine.variant_shop_name})`);
+
+    // Fill the client roast first — the house order must stay untouched.
+    r = await j('POST', '/api/roast-program/fill', { coffee_id: hbId, profile: 'espresso', mode: 'fresh', actual_out_lbs: 46.2, variant_shop_id: shop2 }, STAFF);
+    ok(r.status === 200 && near(r.body.on_hand_now, 26.2, 0.01), `client fill lands on the client shelf (${r.body.on_hand_now} lbs)`);
+    r = await j('GET', '/api/roast-program', null, STAFF);
+    ok(r.body.lines.some(l => l.coffee_id === hbId && l.variant_shop_id === null && l.owed_lbs === 30),
+      'house orders still owed after the client fill — never cross-marked');
+    r = await j('POST', '/api/roast-program/fill', { coffee_id: hbId, profile: 'espresso', mode: 'stock' }, STAFF);
+    ok(r.status === 200 && near(r.body.on_hand_now, 16.8, 0.01), `house fill: client shelf never drawn (house shelf ${r.body.on_hand_now} lbs)`);
+
+    r = await j('GET', '/api/on-hand', null, STAFF);
+    const housePile = r.body.rows.find(x => x.coffee_id === hbId && x.variant_shop_id == null);
+    const clientPile = r.body.rows.find(x => x.coffee_id === hbId && x.variant_shop_id === shop2);
+    ok(housePile && near(housePile.lbs, 16.8, 0.01) && clientPile && near(clientPile.lbs, 26.2, 0.01)
+      && /Venice/.test(clientPile.variant_shop_name), 'On Hand keeps two labeled piles');
+
+    // A new client order is covered from the CLIENT pile only.
+    r = await ingest(shop2, { order_date: '2026-12-02', source_order_id: 9003, items: [{ coffee_id: hbId, roast: 'espresso', lbs: 10 }] });
+    await j('PATCH', `/api/orders/${r.body.hub_order_id}`, { status: 'confirmed' }, STAFF);
+    r = await j('GET', '/api/roast-program', null, STAFF);
+    const cover = r.body.lines.find(l => l.coffee_id === hbId && l.variant_shop_id === shop2);
+    ok(cover && near(cover.stock_lbs, 26.2, 0.01) && cover.batches === 0, 'client order covered by the client pile, no roast');
+    r = await j('POST', '/api/roast-program/fill', { coffee_id: hbId, profile: 'espresso', mode: 'stock', variant_shop_id: shop2 }, STAFF);
+    ok(near(r.body.on_hand_now, 16.2, 0.01), 'client pile drawn down');
+    r = await j('GET', '/api/on-hand', null, STAFF);
+    ok(near(r.body.rows.find(x => x.coffee_id === hbId && x.variant_shop_id == null).lbs, 16.8, 0.01), 'house pile untouched by the client draw');
+
+    r = await j('POST', '/api/on-hand/adjust', { coffee_id: hbId, profile: 'espresso', delta_lbs: -1.2, variant_shop_id: shop2, note: 'samples' }, STAFF);
+    ok(near(r.body.on_hand_now, 15, 0.01), 'manual adjustment lands on the named pile');
+    r = await j('GET', '/api/activity', null, OWNER);
+    ok(r.body.some(a => /filled House Blend · espresso — .*Venice.* roast/.test(a.action)), 'client-roast fills audited by name');
+
     section('adjustment guards');
     r = await j('POST', '/api/on-hand/adjust', { coffee_id: coffeeId, profile: 'espresso', delta_lbs: 0 }, STAFF);
     ok(r.status === 400, 'zero-delta adjustment rejected');

@@ -131,6 +131,29 @@ db.exec(`
     created_at TEXT DEFAULT (datetime('now'))
   );
 
+  -- Blend recipes: which green coffees make up a blend, as ratios summing
+  -- to 1. variant_shop_id NULL is the house recipe; a row set carries a
+  -- client-specific roast (that shop's orders roast as their own batches).
+  CREATE TABLE IF NOT EXISTS blend_components (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    coffee_id INTEGER NOT NULL,
+    variant_shop_id INTEGER,
+    component_coffee_id INTEGER NOT NULL,
+    ratio REAL NOT NULL
+  );
+
+  -- A client variant's own batch math (their roast runs lighter/darker, so
+  -- moisture loss differs). Missing rows fall back to the blend's own
+  -- roast_math override, then the house defaults.
+  CREATE TABLE IF NOT EXISTS blend_variant_math (
+    coffee_id INTEGER NOT NULL,
+    variant_shop_id INTEGER NOT NULL,
+    profile TEXT NOT NULL CHECK(profile IN ('espresso','filter')),
+    green_in REAL NOT NULL,
+    roasted_out REAL NOT NULL,
+    PRIMARY KEY (coffee_id, variant_shop_id, profile)
+  );
+
   CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     expires_at TEXT,
@@ -167,6 +190,7 @@ for (const col of ['info_country TEXT', 'info_region TEXT', 'info_producer TEXT'
 }
 try { db.exec('ALTER TABLE hub_users ADD COLUMN email TEXT'); } catch { /* present */ }
 try { db.exec('ALTER TABLE stock_moves ADD COLUMN created_by TEXT'); } catch { /* present */ }
+try { db.exec('ALTER TABLE stock_moves ADD COLUMN variant_shop_id INTEGER'); } catch { /* present */ }
 try { db.exec('ALTER TABLE shops ADD COLUMN app_url TEXT'); } catch { /* present */ }
 // Pre-chain databases keep login columns ON shops until the shop_logins
 // migration below lifts them out; fresh databases never grow them.
@@ -1111,6 +1135,8 @@ function catalogItemFull(id) {
   item.exclusive_shop_ids = db.prepare('SELECT shop_id FROM catalog_visibility WHERE coffee_id=?').all(id).map(r => r.shop_id);
   try { item.info_sections = item.info_sections ? JSON.parse(item.info_sections) : []; } catch { item.info_sections = []; }
   try { item.profile_tags = item.profile_tags ? JSON.parse(item.profile_tags) : []; } catch { item.profile_tags = []; }
+  item.has_recipe = item.badge === 'Blend'
+    ? !!db.prepare('SELECT 1 FROM blend_components WHERE coffee_id=? LIMIT 1').get(id) : false;
   return item;
 }
 
@@ -1382,6 +1408,119 @@ app.post('/api/yield/apply', requireOwner, (req, res) => {
     results.push({ ok: true, coffee_id: r.lastInsertRowid, name, created: true });
   }
   res.json({ applied: results.filter(r => r.ok).length, results });
+});
+
+// ─── Blend recipes ───────────────────────────────────────────────────────────
+// A coffee with the Blend badge carries a recipe: house components (ratios
+// summing to 1) plus optional client-specific roasts — a shop with its own
+// composition and its own batch math. The Roast page splits demand per
+// variant and weighs out each batch's green charge from the recipe.
+app.get('/api/blends/:id', (req, res) => {
+  const coffee = db.prepare('SELECT * FROM catalog WHERE id=?').get(parseInt(req.params.id, 10) || -1);
+  if (!coffee) return res.status(404).json({ error: 'No such coffee' });
+  const mathRow = p => db.prepare('SELECT green_in, roasted_out FROM roast_math WHERE coffee_id=? AND profile=?').get(coffee.id, p) || null;
+  const vMath = (sid, p) => db.prepare('SELECT green_in, roasted_out FROM blend_variant_math WHERE coffee_id=? AND variant_shop_id=? AND profile=?').get(coffee.id, sid, p) || null;
+  res.json({
+    coffee_id: coffee.id, name: coffee.name, is_blend: coffee.badge === 'Blend',
+    house: { components: blendComponents(coffee.id) || [], math: { espresso: mathRow('espresso'), filter: mathRow('filter') } },
+    variants: [...blendVariantShops(coffee.id)].map(sid => ({
+      shop_id: sid,
+      shop_name: (db.prepare('SELECT name FROM shops WHERE id=?').get(sid) || {}).name || `shop ${sid}`,
+      components: blendComponents(coffee.id, sid) || [],
+      math: { espresso: vMath(sid, 'espresso'), filter: vMath(sid, 'filter') },
+    })),
+    // Pickable bases: any catalog coffee (archived/hidden included — a base
+    // never sold on its own still counts) that is not itself a blend.
+    pick_from: db.prepare('SELECT id, name, badge, active FROM catalog WHERE id != ? ORDER BY active DESC, name').all(coffee.id)
+      .filter(c => c.badge !== 'Blend' && !db.prepare('SELECT 1 FROM blend_components WHERE coffee_id=? LIMIT 1').get(c.id))
+      .map(c => ({ id: c.id, name: c.name, active: c.active })),
+    shops: db.prepare('SELECT id, name FROM shops ORDER BY name').all(),
+  });
+});
+
+app.put('/api/blends/:id', requireOwner, (req, res) => {
+  const coffee = db.prepare('SELECT * FROM catalog WHERE id=?').get(parseInt(req.params.id, 10) || -1);
+  if (!coffee) return res.status(404).json({ error: 'No such coffee' });
+  if (coffee.badge !== 'Blend') return res.status(400).json({ error: 'Mark the coffee with the Blend badge first — recipes belong to blends' });
+  const b = req.body || {};
+  const house = b.house || {};
+  const variants = Array.isArray(b.variants) ? b.variants.slice(0, 20) : [];
+
+  // An empty house recipe with no variants clears the blend's recipe.
+  if (!(Array.isArray(house.components) && house.components.length) && !variants.length) {
+    db.prepare('DELETE FROM blend_components WHERE coffee_id=?').run(coffee.id);
+    db.prepare('DELETE FROM blend_variant_math WHERE coffee_id=?').run(coffee.id);
+    audit(req, `cleared the blend recipe for "${coffee.name}"`);
+    return res.json({ ok: true, cleared: true });
+  }
+
+  const checkComponents = (list, label) => {
+    if (!Array.isArray(list) || list.length < 2 || list.length > 8) return `${label}: 2 to 8 components required`;
+    const seen = new Set();
+    let sum = 0;
+    for (const c of list) {
+      const cid = parseInt(c && c.coffee_id, 10);
+      const ratio = parseFloat(c && c.ratio);
+      if (!Number.isFinite(cid)) return `${label}: every component needs a coffee`;
+      if (cid === coffee.id) return `${label}: a blend cannot contain itself`;
+      if (seen.has(cid)) return `${label}: the same coffee appears twice`;
+      seen.add(cid);
+      const comp = db.prepare('SELECT id, name, badge FROM catalog WHERE id=?').get(cid);
+      if (!comp) return `${label}: component coffee not in the catalog`;
+      if (comp.badge === 'Blend' || db.prepare('SELECT 1 FROM blend_components WHERE coffee_id=? LIMIT 1').get(cid))
+        return `${label}: "${comp.name}" is itself a blend — blends cannot nest`;
+      if (!(ratio > 0) || ratio > 1) return `${label}: each share must be between 0 and 100%`;
+      sum += ratio;
+    }
+    if (Math.abs(sum - 1) > 0.001) return `${label}: shares must sum to 100% (got ${(sum * 100).toFixed(1)}%)`;
+    return null;
+  };
+  const checkMath = (m, label) => {
+    if (m == null) return null;
+    for (const p of ['espresso', 'filter']) {
+      const v = m[p];
+      if (v == null || v.green_in == null || v.green_in === '') continue;
+      const gi = parseFloat(v.green_in), ro = parseFloat(v.roasted_out);
+      if (!(gi > 0) || !(ro > 0) || !(ro < gi)) return `${label} ${p} batch: green in must exceed roasted out, both above zero`;
+    }
+    return null;
+  };
+
+  let err = checkComponents(house.components, 'House recipe') || checkMath(house.math, 'House');
+  if (err) return res.status(400).json({ error: err });
+  const vShops = new Set();
+  for (const v of variants) {
+    const sid = parseInt(v && v.shop_id, 10);
+    const shop = db.prepare('SELECT id, name FROM shops WHERE id=?').get(sid);
+    if (!shop) return res.status(400).json({ error: 'Client roast: pick a shop' });
+    if (vShops.has(sid)) return res.status(400).json({ error: `Two client roasts for ${shop.name} — one per client` });
+    vShops.add(sid);
+    err = checkComponents(v.components, `${shop.name} recipe`) || checkMath(v.math, shop.name);
+    if (err) return res.status(400).json({ error: err });
+  }
+
+  const setMath = (v, run) => { if (v && v.green_in != null && v.green_in !== '') run(parseFloat(v.green_in), parseFloat(v.roasted_out)); };
+  db.transaction(() => {
+    db.prepare('DELETE FROM blend_components WHERE coffee_id=?').run(coffee.id);
+    db.prepare('DELETE FROM blend_variant_math WHERE coffee_id=?').run(coffee.id);
+    const ins = db.prepare('INSERT INTO blend_components (coffee_id, variant_shop_id, component_coffee_id, ratio) VALUES (?,?,?,?)');
+    for (const c of house.components) ins.run(coffee.id, null, parseInt(c.coffee_id, 10), parseFloat(c.ratio));
+    for (const p of ['espresso', 'filter']) {
+      const v = house.math && house.math[p];
+      if (v && v.green_in != null && v.green_in !== '')
+        db.prepare('INSERT OR REPLACE INTO roast_math (coffee_id, profile, green_in, roasted_out) VALUES (?,?,?,?)')
+          .run(coffee.id, p, parseFloat(v.green_in), parseFloat(v.roasted_out));
+      else db.prepare('DELETE FROM roast_math WHERE coffee_id=? AND profile=?').run(coffee.id, p);
+    }
+    const insM = db.prepare('INSERT OR REPLACE INTO blend_variant_math (coffee_id, variant_shop_id, profile, green_in, roasted_out) VALUES (?,?,?,?,?)');
+    for (const v of variants) {
+      const sid = parseInt(v.shop_id, 10);
+      for (const c of v.components) ins.run(coffee.id, sid, parseInt(c.coffee_id, 10), parseFloat(c.ratio));
+      for (const p of ['espresso', 'filter']) setMath(v.math && v.math[p], (gi, ro) => insM.run(coffee.id, sid, p, gi, ro));
+    }
+  })();
+  audit(req, `saved the blend recipe for "${coffee.name}" (${house.components.length} components${variants.length ? `, ${variants.length} client roast${variants.length === 1 ? '' : 's'}` : ''})`);
+  res.json({ ok: true });
 });
 
 const BADGES = ['Blend', 'Single Origin', 'Single Farm', 'Single Lot', 'Decaf'];
@@ -1836,37 +1975,74 @@ const PROFILE_ROASTS = {
   legacy_retail: ['retail'],
 };
 
-function batchFor(coffeeId, profile) {
+function batchFor(coffeeId, profile, variantShopId = null) {
   if (profile === 'legacy_retail') return null;
+  if (variantShopId != null) {
+    const v = db.prepare('SELECT * FROM blend_variant_math WHERE coffee_id=? AND variant_shop_id=? AND profile=?')
+      .get(coffeeId || -1, variantShopId, profile);
+    if (v) return { green_in: v.green_in, roasted_out: v.roasted_out, own: true };
+  }
   const own = db.prepare('SELECT * FROM roast_math WHERE coffee_id=? AND profile=?').get(coffeeId || -1, profile);
   const def = db.prepare('SELECT * FROM roast_math WHERE coffee_id=0 AND profile=?').get(profile);
   const b = own || def;
   return { green_in: b.green_in, roasted_out: b.roasted_out, own: !!own };
 }
 
-function stockLbs(coffeeId, profile) {
-  return r2(db.prepare('SELECT COALESCE(SUM(delta_lbs),0) s FROM stock_moves WHERE coffee_id=? AND profile=?')
-    .get(coffeeId || -1, profile).s);
+// Stock lives per coffee × profile × variant: a client roast's shelf line is
+// that client's coffee and never fills another shop's order.
+function stockLbs(coffeeId, profile, variantShopId = null) {
+  const row = variantShopId == null
+    ? db.prepare('SELECT COALESCE(SUM(delta_lbs),0) s FROM stock_moves WHERE coffee_id=? AND profile=? AND variant_shop_id IS NULL')
+      .get(coffeeId || -1, profile)
+    : db.prepare('SELECT COALESCE(SUM(delta_lbs),0) s FROM stock_moves WHERE coffee_id=? AND profile=? AND variant_shop_id=?')
+      .get(coffeeId || -1, profile, variantShopId);
+  return r2(row.s);
 }
 
-// Unroasted demand grouped by coffee × profile.
+// The recipe for a blend × variant (null = house). Null when none is saved.
+function blendComponents(coffeeId, variantShopId = null) {
+  const rows = variantShopId == null
+    ? db.prepare(`SELECT bc.component_coffee_id, bc.ratio, c.name FROM blend_components bc
+        JOIN catalog c ON c.id = bc.component_coffee_id
+        WHERE bc.coffee_id=? AND bc.variant_shop_id IS NULL ORDER BY bc.ratio DESC, c.name`).all(coffeeId)
+    : db.prepare(`SELECT bc.component_coffee_id, bc.ratio, c.name FROM blend_components bc
+        JOIN catalog c ON c.id = bc.component_coffee_id
+        WHERE bc.coffee_id=? AND bc.variant_shop_id=? ORDER BY bc.ratio DESC, c.name`).all(coffeeId, variantShopId);
+  return rows.length ? rows.map(r => ({ coffee_id: r.component_coffee_id, name: r.name, ratio: r.ratio })) : null;
+}
+
+// Which shops carry their own variant of each blend.
+function blendVariantShops(coffeeId) {
+  return new Set(db.prepare('SELECT DISTINCT variant_shop_id FROM blend_components WHERE coffee_id=? AND variant_shop_id IS NOT NULL')
+    .all(coffeeId).map(r => r.variant_shop_id));
+}
+
+// Unroasted demand grouped by coffee × profile × blend variant: orders from
+// a shop with its own client roast split into their own line, since a
+// different green composition cannot share a batch.
 function roastDemand() {
   const rows = db.prepare(
-    `SELECT oi.coffee_id, oi.coffee_name, oi.roast, SUM(oi.lbs) lbs, SUM(COALESCE(oi.bags,0)) bags,
+    `SELECT oi.coffee_id, oi.coffee_name, oi.roast, o.shop_id, SUM(oi.lbs) lbs, SUM(COALESCE(oi.bags,0)) bags,
             GROUP_CONCAT(DISTINCT o.id) order_ids, GROUP_CONCAT(DISTINCT s.name) shop_names
      FROM order_items oi
      JOIN orders o ON o.id = oi.order_id
      JOIN shops s ON s.id = o.shop_id
      WHERE o.status = 'confirmed' AND COALESCE(oi.roasted, 0) = 0
-     GROUP BY oi.coffee_id, oi.coffee_name, oi.roast`
+     GROUP BY oi.coffee_id, oi.coffee_name, oi.roast, o.shop_id`
   ).all();
+  const variantCache = new Map();
+  const variantsFor = cid => {
+    if (!variantCache.has(cid)) variantCache.set(cid, blendVariantShops(cid));
+    return variantCache.get(cid);
+  };
   const byKey = new Map();
   for (const r of rows) {
     const profile = r.roast === 'retail' ? 'legacy_retail'
       : PROFILE_ROASTS.espresso.includes(r.roast) ? 'espresso' : 'filter';
-    const key = `${r.coffee_id}:${profile}`;
+    const variantShopId = variantsFor(r.coffee_id).has(r.shop_id) ? r.shop_id : null;
+    const key = `${r.coffee_id}:${profile}:${variantShopId ?? 'house'}`;
     const c = byKey.get(key) || {
-      coffee_id: r.coffee_id, coffee_name: r.coffee_name, profile,
+      coffee_id: r.coffee_id, coffee_name: r.coffee_name, profile, variant_shop_id: variantShopId,
       wholesale_lbs: 0, retail_bags: 0, retail_lbs: 0,
       orderIds: new Set(), shops: new Set(),
     };
@@ -1886,8 +2062,8 @@ function planLine(d, mode) {
   if (d.profile === 'legacy_retail') {
     return { owed_lbs: owed, stock_lbs: 0, from_stock: 0, short_lbs: owed, batches: null, green_in_lbs: null, expected_out_lbs: null, leftover_lbs: null };
   }
-  const b = batchFor(d.coffee_id, d.profile);
-  const stock = stockLbs(d.coffee_id, d.profile);
+  const b = batchFor(d.coffee_id, d.profile, d.variant_shop_id ?? null);
+  const stock = stockLbs(d.coffee_id, d.profile, d.variant_shop_id ?? null);
   const fromStock = mode === 'fresh' ? 0 : r2(Math.min(Math.max(0, stock), owed));
   const short = r2(Math.max(0, owed - fromStock));
   const batches = short > 0 ? Math.ceil(short / b.roasted_out - 1e-9) : 0;
@@ -1905,12 +2081,17 @@ app.get('/api/roast-program', (req, res) => {
   const lines = roastDemand()
     .map(d => ({
       coffee_id: d.coffee_id, coffee_name: d.coffee_name, profile: d.profile,
+      variant_shop_id: d.variant_shop_id ?? null,
+      variant_shop_name: d.variant_shop_id
+        ? ((db.prepare('SELECT name FROM shops WHERE id=?').get(d.variant_shop_id) || {}).name || `shop ${d.variant_shop_id}`) : null,
+      components: blendComponents(d.coffee_id, d.variant_shop_id ?? null),
       wholesale_lbs: r2(d.wholesale_lbs), retail_bags: d.retail_bags, retail_lbs: r2(d.retail_lbs),
       orders_count: d.orderIds.size, shops: [...d.shops],
       ...planLine(d, 'stock'),
       fresh: planLine(d, 'fresh'),
     }))
-    .sort((a, b) => a.coffee_name.localeCompare(b.coffee_name) || a.profile.localeCompare(b.profile));
+    .sort((a, b) => a.coffee_name.localeCompare(b.coffee_name) || a.profile.localeCompare(b.profile)
+      || String(a.variant_shop_name || '').localeCompare(String(b.variant_shop_name || '')));
   const legacy = db.prepare("SELECT COUNT(*) n FROM orders WHERE status='confirmed' AND id NOT IN (SELECT DISTINCT order_id FROM order_items)").get().n;
   res.json({
     lines,
@@ -1933,34 +2114,43 @@ app.post('/api/roast-program/fill', async (req, res) => {
     const coffeeId = parseInt((req.body || {}).coffee_id, 10);
     const profile = String((req.body || {}).profile || '');
     const mode = (req.body || {}).mode === 'fresh' ? 'fresh' : 'stock';
+    const rawVariant = (req.body || {}).variant_shop_id;
+    const variant = rawVariant == null ? null : (parseInt(rawVariant, 10) || null);
     if (!Number.isFinite(coffeeId) || !PROFILE_ROASTS[profile])
       return res.status(400).json({ error: 'coffee_id and profile (espresso | filter | legacy_retail) required' });
 
-    const d = roastDemand().find(x => x.coffee_id === coffeeId && x.profile === profile);
-    if (!d) return res.status(404).json({ error: 'No unroasted items for that coffee and profile' });
+    const d = roastDemand().find(x => x.coffee_id === coffeeId && x.profile === profile
+      && (x.variant_shop_id ?? null) === variant);
+    if (!d) return res.status(404).json({ error: 'No unroasted items for that coffee, profile and roast variant' });
     const plan = planLine(d, mode);
 
     if (profile !== 'legacy_retail') {
+      const variantTag = variant ? ` — ${d.variant_shop_name || (db.prepare('SELECT name FROM shops WHERE id=?').get(variant) || {}).name || 'client'} roast` : '';
       let actual = 0;
       if (plan.batches > 0) {
         actual = parseFloat((req.body || {}).actual_out_lbs);
         if (!Number.isFinite(actual) || actual <= 0) actual = plan.expected_out_lbs;
-        db.prepare('INSERT INTO stock_moves (coffee_id, coffee_name, profile, delta_lbs, reason, created_by) VALUES (?,?,?,?,?,?)')
+        db.prepare('INSERT INTO stock_moves (coffee_id, coffee_name, profile, delta_lbs, reason, created_by, variant_shop_id) VALUES (?,?,?,?,?,?,?)')
           .run(coffeeId, d.coffee_name, profile, r2(actual),
-            `Roasted ${plan.batches} batch${plan.batches === 1 ? '' : 'es'}${mode === 'fresh' ? ' (fresh — stock left alone)' : ''}`, req.hubUser.username);
+            `Roasted ${plan.batches} batch${plan.batches === 1 ? '' : 'es'}${mode === 'fresh' ? ' (fresh — stock left alone)' : ''}${variantTag}`, req.hubUser.username, variant);
       }
-      db.prepare('INSERT INTO stock_moves (coffee_id, coffee_name, profile, delta_lbs, reason, created_by) VALUES (?,?,?,?,?,?)')
+      db.prepare('INSERT INTO stock_moves (coffee_id, coffee_name, profile, delta_lbs, reason, created_by, variant_shop_id) VALUES (?,?,?,?,?,?,?)')
         .run(coffeeId, d.coffee_name, profile, -plan.owed_lbs,
-          `Filled ${d.orderIds.size} order${d.orderIds.size === 1 ? '' : 's'}${plan.batches ? '' : ' from stock'}`, req.hubUser.username);
-      audit(req, `filled ${d.coffee_name} · ${profile} (${mode}${plan.batches ? `, ${plan.batches} batch${plan.batches === 1 ? '' : 'es'}` : ''}, ${d.orderIds.size} order${d.orderIds.size === 1 ? '' : 's'})`);
+          `Filled ${d.orderIds.size} order${d.orderIds.size === 1 ? '' : 's'}${plan.batches ? '' : ' from stock'}${variantTag}`, req.hubUser.username, variant);
+      audit(req, `filled ${d.coffee_name} · ${profile}${variantTag} (${mode}${plan.batches ? `, ${plan.batches} batch${plan.batches === 1 ? '' : 'es'}` : ''}, ${d.orderIds.size} order${d.orderIds.size === 1 ? '' : 's'})`);
     }
 
+    // Only the variant's own orders are marked roasted: a client-roast fill
+    // never closes another shop's items, and the house fill skips shops that
+    // have their own variant.
+    const variantShops = blendVariantShops(coffeeId);
     const roasts = PROFILE_ROASTS[profile];
     const items = db.prepare(
-      `SELECT oi.id, oi.order_id FROM order_items oi JOIN orders o ON o.id = oi.order_id
+      `SELECT oi.id, oi.order_id, o.shop_id FROM order_items oi JOIN orders o ON o.id = oi.order_id
        WHERE o.status='confirmed' AND oi.coffee_id=? AND oi.roast IN (${roasts.map(() => '?').join(',')})
          AND COALESCE(oi.roasted,0)=0`
-    ).all(coffeeId, ...roasts);
+    ).all(coffeeId, ...roasts)
+      .filter(i => variant != null ? i.shop_id === variant : !variantShops.has(i.shop_id));
     const upd = db.prepare("UPDATE order_items SET roasted=1, roasted_at=datetime('now') WHERE id=?");
     for (const i of items) upd.run(i.id);
 
@@ -1980,7 +2170,7 @@ app.post('/api/roast-program/fill', async (req, res) => {
     res.json({
       ok: true, mode, items_roasted: items.length, orders_affected: orderIds.length,
       shops: [...d.shops], batches: plan.batches, roasted_emails: emails,
-      on_hand_now: profile === 'legacy_retail' ? null : stockLbs(coffeeId, profile),
+      on_hand_now: profile === 'legacy_retail' ? null : stockLbs(coffeeId, profile, variant),
     });
   } catch (err) {
     console.error(err);
@@ -2025,24 +2215,29 @@ app.put('/api/roast-math', (req, res) => {
 // ─── On Hand (roasted coffee at the roastery) ────────────────────────────────
 app.get('/api/on-hand', (req, res) => {
   const stock = db.prepare(
-    `SELECT coffee_id, profile, MAX(coffee_name) coffee_name, ROUND(SUM(delta_lbs), 2) lbs,
-            MAX(CASE WHEN delta_lbs > 0 THEN created_at END) last_roast_at
-     FROM stock_moves GROUP BY coffee_id, profile
-     HAVING ABS(SUM(delta_lbs)) > 0.001 OR MAX(created_at) > datetime('now','-60 days')`
+    `SELECT m.coffee_id, m.profile, m.variant_shop_id, MAX(s.name) variant_shop_name,
+            MAX(m.coffee_name) coffee_name, ROUND(SUM(m.delta_lbs), 2) lbs,
+            MAX(CASE WHEN m.delta_lbs > 0 THEN m.created_at END) last_roast_at
+     FROM stock_moves m LEFT JOIN shops s ON s.id = m.variant_shop_id
+     GROUP BY m.coffee_id, m.profile, m.variant_shop_id
+     HAVING ABS(SUM(m.delta_lbs)) > 0.001 OR MAX(m.created_at) > datetime('now','-60 days')`
   ).all();
   // Committed = what confirmed unroasted demand would draw from each pile.
   const demand = roastDemand();
   const rows = stock.map(s => {
-    const d = demand.find(x => x.coffee_id === s.coffee_id && x.profile === s.profile);
+    const d = demand.find(x => x.coffee_id === s.coffee_id && x.profile === s.profile
+      && (x.variant_shop_id ?? null) === (s.variant_shop_id ?? null));
     const owed = d ? r2(d.wholesale_lbs + d.retail_lbs) : 0;
     const committed = r2(Math.min(Math.max(0, s.lbs), owed));
     return { ...s, committed_lbs: committed, free_lbs: r2(s.lbs - committed) };
-  }).sort((a, b) => a.coffee_name.localeCompare(b.coffee_name) || a.profile.localeCompare(b.profile));
+  }).sort((a, b) => a.coffee_name.localeCompare(b.coffee_name) || a.profile.localeCompare(b.profile)
+    || String(a.variant_shop_name || '').localeCompare(String(b.variant_shop_name || '')));
   res.json({
     rows,
     total_lbs: r2(rows.reduce((s, r) => s + r.lbs, 0)),
     free_lbs: r2(rows.reduce((s, r) => s + r.free_lbs, 0)),
-    moves: db.prepare('SELECT * FROM stock_moves ORDER BY id DESC LIMIT 40').all(),
+    moves: db.prepare(`SELECT m.*, s.name variant_shop_name FROM stock_moves m
+      LEFT JOIN shops s ON s.id = m.variant_shop_id ORDER BY m.id DESC LIMIT 40`).all(),
   });
 });
 
@@ -2057,11 +2252,15 @@ app.post('/api/on-hand/adjust', (req, res) => {
   const name = coffee ? coffee.name
     : (db.prepare('SELECT coffee_name FROM stock_moves WHERE coffee_id=? LIMIT 1').get(coffeeId) || {}).coffee_name;
   if (!name) return res.status(404).json({ error: 'Unknown coffee' });
+  const rawVariant = (req.body || {}).variant_shop_id;
+  const variant = rawVariant == null ? null : (parseInt(rawVariant, 10) || null);
+  if (variant != null && !db.prepare('SELECT 1 FROM shops WHERE id=?').get(variant))
+    return res.status(400).json({ error: 'No such shop for that roast variant' });
   const note = String((req.body || {}).note || '').slice(0, 200);
-  db.prepare('INSERT INTO stock_moves (coffee_id, coffee_name, profile, delta_lbs, reason, created_by) VALUES (?,?,?,?,?,?)')
-    .run(coffeeId, name, profile, r2(delta), `Manual adjustment${note ? ` — ${note}` : ''}`, req.hubUser.username);
+  db.prepare('INSERT INTO stock_moves (coffee_id, coffee_name, profile, delta_lbs, reason, created_by, variant_shop_id) VALUES (?,?,?,?,?,?,?)')
+    .run(coffeeId, name, profile, r2(delta), `Manual adjustment${note ? ` — ${note}` : ''}`, req.hubUser.username, variant);
   audit(req, `adjusted On Hand: ${name} · ${profile} ${delta > 0 ? '+' : ''}${r2(delta)} lbs${note ? ` (${note})` : ''}`);
-  res.json({ ok: true, on_hand_now: stockLbs(coffeeId, profile) });
+  res.json({ ok: true, on_hand_now: stockLbs(coffeeId, profile, variant) });
 });
 
 // Fulfillment pack tracking: tick items off as they are physically packed.
